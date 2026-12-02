@@ -107,7 +107,7 @@ impl Setup {
                     Ok(Ok(core)) => {
                         let Some(requests) = this.requests.take() else { return; };
                         window.remove_window();
-                        crate::open_main(core, requests, cx);
+                        crate::open_after_core(core, requests, cx);
                         return;
                     }
                     Ok(Err(need)) => {

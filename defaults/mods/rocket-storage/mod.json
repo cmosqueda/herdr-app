@@ -1,0 +1,14 @@
+{
+  "place": "none",
+  "title": "Rocket Storage & Data Folder",
+  "overlay": { "kind": "dialog", "width": 580 },
+  "palette": [
+    {
+      "title": "Rocket: Storage & Data Folder",
+      "group": "Rocket",
+      "command": "mod.open",
+      "args": { "name": "rocket-storage" },
+      "words": "rocket database sqlite storage data folder compact projects"
+    }
+  ]
+}

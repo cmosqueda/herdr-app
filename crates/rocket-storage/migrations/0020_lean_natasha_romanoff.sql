@@ -1,0 +1,1 @@
+CREATE INDEX `chunks_document_idx` ON `chunks` (`document_id`);

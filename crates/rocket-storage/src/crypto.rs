@@ -1,0 +1,149 @@
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use anyhow::{Context, Result, anyhow};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use scrypt::{Params, scrypt};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Preserved verbatim from `src/lib/crypto.ts` so existing encrypted API keys
+/// and GitHub tokens in `rocket-rag.db` decrypt identically in Rust.
+const SCRYPT_SALT: &[u8] = b"rocket-kos-lite-app-settings";
+const KEY_FILE_NAME: &str = ".encryption-key";
+
+#[derive(Clone)]
+pub struct SecretBox {
+    key: [u8; 32],
+}
+
+impl SecretBox {
+    /// Derives the 32-byte AES-256-GCM key using the exact Node.js `crypto.scryptSync`
+    /// default parameters (`N=16384` / `log_n=14`, `r=8`, `p=1`).
+    pub fn from_passphrase(passphrase: &str) -> Result<Self> {
+        let params = Params::new(14, 8, 1, 32).map_err(|e| anyhow!("invalid scrypt params: {e}"))?;
+        let mut key = [0u8; 32];
+        scrypt(passphrase.as_bytes(), SCRYPT_SALT, &params, &mut key)
+            .map_err(|e| anyhow!("scrypt derivation failed: {e}"))?;
+        Ok(Self { key })
+    }
+
+    /// Loads the passphrase from `ROCKET_RAG_ENCRYPTION_KEY`, or loads/creates
+    /// `<data_dir>/.encryption-key` (32 random bytes, Base64-encoded).
+    pub fn open_for_dir(data_dir: &Path) -> Result<Self> {
+        let passphrase = match std::env::var("ROCKET_RAG_ENCRYPTION_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(env_key) => env_key,
+            None => load_or_create_key_file(&data_dir.join(KEY_FILE_NAME))?,
+        };
+        Self::from_passphrase(&passphrase)
+    }
+
+    /// Encrypts plaintext into Base64(`iv (12B) || authTag (16B) || ciphertext`),
+    /// byte-for-byte compatible with `src/lib/crypto.ts`.
+    pub fn encrypt(&self, plaintext: &str) -> Result<String> {
+        let mut iv = [0u8; 12];
+        getrandom::getrandom(&mut iv).map_err(|e| anyhow!("random IV failed: {e}"))?;
+        self.encrypt_with_iv(plaintext, &iv)
+    }
+
+    fn encrypt_with_iv(&self, plaintext: &str, iv: &[u8; 12]) -> Result<String> {
+        let cipher = Aes256Gcm::new_from_slice(&self.key)
+            .map_err(|e| anyhow!("invalid AES key: {e}"))?;
+        let nonce = Nonce::from_slice(iv);
+        // `aes_gcm` returns `ciphertext || authTag (16B)`; Node `crypto.ts` stores `iv || authTag || ciphertext`.
+        let mut ct_and_tag = cipher
+            .encrypt(nonce, plaintext.as_bytes())
+            .map_err(|e| anyhow!("AES-256-GCM encrypt failed: {e}"))?;
+        let tag_start = ct_and_tag
+            .len()
+            .checked_sub(16)
+            .ok_or_else(|| anyhow!("missing GCM auth tag"))?;
+        let tag = ct_and_tag.split_off(tag_start);
+        let mut packed = Vec::with_capacity(12 + 16 + ct_and_tag.len());
+        packed.extend_from_slice(iv);
+        packed.extend_from_slice(&tag);
+        packed.extend_from_slice(&ct_and_tag);
+        Ok(BASE64.encode(packed))
+    }
+
+    /// Decrypts Base64(`iv (12B) || authTag (16B) || ciphertext`) back to UTF-8 plaintext.
+    pub fn decrypt(&self, payload: &str) -> Result<String> {
+        let raw = BASE64
+            .decode(payload.trim())
+            .context("invalid base64 payload")?;
+        if raw.len() < 28 {
+            return Err(anyhow!("encrypted payload too short ({} bytes)", raw.len()));
+        }
+        let iv = &raw[0..12];
+        let tag = &raw[12..28];
+        let ciphertext = &raw[28..];
+        let mut ct_and_tag = Vec::with_capacity(ciphertext.len() + 16);
+        ct_and_tag.extend_from_slice(ciphertext);
+        ct_and_tag.extend_from_slice(tag);
+
+        let cipher = Aes256Gcm::new_from_slice(&self.key)
+            .map_err(|e| anyhow!("invalid AES key: {e}"))?;
+        let plaintext = cipher
+            .decrypt(Nonce::from_slice(iv), ct_and_tag.as_slice())
+            .map_err(|e| anyhow!("AES-256-GCM decrypt failed: {e}"))?;
+        String::from_utf8(plaintext).context("decrypted payload is not valid UTF-8")
+    }
+}
+
+fn load_or_create_key_file(path: &PathBuf) -> Result<String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating key dir {}", parent.display()))?;
+    }
+    if path.exists() {
+        return Ok(fs::read_to_string(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .trim()
+            .to_string());
+    }
+    let mut material = [0u8; 32];
+    getrandom::getrandom(&mut material).map_err(|e| anyhow!("random key failed: {e}"))?;
+    let encoded = BASE64.encode(material);
+    fs::write(path, &encoded).with_context(|| format!("writing {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(encoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exact ciphertext generated by Node.js `src/lib/crypto.ts` with
+    /// passphrase `"test-passphrase-123"` and IV `0102030405060708090a0b0c`.
+    const NODE_VECTOR: &str = "AQIDBAUGBwgJCgsMeXvdWy3FREHQY13suRhXLKHKg6jSYAC7xfWfRoMKS4tSX2BB";
+
+    #[test]
+    fn decrypts_node_crypto_vector_exactly() {
+        let sb = SecretBox::from_passphrase("test-passphrase-123").unwrap();
+        assert_eq!(sb.decrypt(NODE_VECTOR).unwrap(), "sk-rocket-secret-key");
+
+        let iv = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        assert_eq!(
+            sb.encrypt_with_iv("sk-rocket-secret-key", &iv).unwrap(),
+            NODE_VECTOR
+        );
+    }
+
+    #[test]
+    fn round_trips_random_iv() {
+        let sb = SecretBox::from_passphrase("another-passphrase").unwrap();
+        let c1 = sb.encrypt("gho_secret_token_123").unwrap();
+        let c2 = sb.encrypt("gho_secret_token_123").unwrap();
+        assert_ne!(c1, c2);
+        assert_eq!(sb.decrypt(&c1).unwrap(), "gho_secret_token_123");
+        assert_eq!(sb.decrypt(&c2).unwrap(), "gho_secret_token_123");
+    }
+}

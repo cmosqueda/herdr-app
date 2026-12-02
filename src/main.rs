@@ -27,6 +27,8 @@ mod mod_files;
 mod process_cwd;
 mod programs;
 mod remote_shell;
+mod rocket_host;
+mod rocket_onboarding;
 mod settings;
 mod setup;
 mod sound;
@@ -245,10 +247,27 @@ fn main() {
                 control::listen(tx);
             }
             match core {
-                Ok(core) => open_main(core, requests, cx),
+                Ok(core) => open_after_core(core, requests, cx),
                 Err(need) => setup::open(need, requests, cx),
             }
         });
+}
+
+/// Opens first-run Rocket data-folder onboarding when needed; otherwise
+/// initializes local SQLite storage and opens the main terminal window.
+pub fn open_after_core(
+    core: std::sync::Arc<hc::Core>,
+    requests: async_channel::Receiver<mods::Request>,
+    cx: &mut App,
+) {
+    if rocket_storage::needs_onboarding() {
+        rocket_onboarding::open(core, requests, cx);
+        return;
+    }
+    if let Err(err) = rocket_host::init_from_resolved() {
+        tracing::error!("rocket-storage init failed: {err:#}");
+    }
+    open_main(core, requests, cx);
 }
 
 /// The main window, on a connected core.

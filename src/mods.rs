@@ -1608,6 +1608,8 @@ pub fn install_policy() -> async_channel::Receiver<Request> {
         p.with_capabilities(capabilities())
             .with_host_module(module(Instance { name: String::new(), props: Value::Null }, 0))
             .expect("herdr module is valid")
+            .with_host_module(crate::rocket_host::module())
+            .expect("rocket module is valid")
     });
     let (tx, rx) = async_channel::unbounded();
     let _ = REQUESTS.set(tx);
@@ -1646,7 +1648,9 @@ fn mod_policy(inst: &Instance) -> (u64, herdr_shell::policy::Policy) {
         .with_capabilities(capabilities_at(home(), app_dir(), inst.name == "frame-palette"))
         .with_shared_storage_path(dir.join(file))
         .with_host_module(module(inst.clone(), copy))
-        .expect("herdr module is valid");
+        .expect("herdr module is valid")
+        .with_host_module(crate::rocket_host::module())
+        .expect("rocket module is valid");
     (copy, policy)
 }
 
