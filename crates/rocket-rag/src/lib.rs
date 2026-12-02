@@ -82,4 +82,34 @@ mod tests {
         drop(db);
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    #[ignore = "local benchmark against ROCKET_BENCH_FOLDER"]
+    fn bench_real_folder_sync() {
+        let folder = std::env::var("ROCKET_BENCH_FOLDER").expect("set ROCKET_BENCH_FOLDER");
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let data_dir = std::env::temp_dir().join(format!("rocket-bench-sync-{}-{nanos}", std::process::id()));
+        let mut db = RocketDb::open(data_dir.clone(), DataDirSource::Bootstrap, RetrievalMode::FtsOnly).unwrap();
+        let proj = db.create_project("Bench").unwrap();
+        db.add_watched_folder(proj.id, &folder).unwrap();
+        let res1 = sync_project(&mut db, proj.id).unwrap();
+        let res2 = sync_project(&mut db, proj.id).unwrap();
+        let t_notes = std::time::Instant::now();
+        let notes = list_notes(&db, Some(proj.id), SearchScope::Project, None, 60).unwrap();
+        let notes_ms = t_notes.elapsed().as_millis();
+        let t_search = std::time::Instant::now();
+        let hits = search_by_document(&db, Some(proj.id), SearchScope::Project, "auth", 20, None, None).unwrap();
+        let search_ms = t_search.elapsed().as_millis();
+        println!(
+            "COLD: scanned={} indexed={} chunks={} links={} elapsed_ms={}",
+            res1.files_scanned, res1.documents_indexed, res1.chunks_indexed, res1.links_resolved, res1.elapsed_ms
+        );
+        println!(
+            "WARM: scanned={} skipped={} elapsed_ms={}",
+            res2.files_scanned, res2.documents_skipped, res2.elapsed_ms
+        );
+        println!("QUERY: list_notes={} ({}ms) search_hits={} ({}ms)", notes.len(), notes_ms, hits.len(), search_ms);
+        drop(db);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
 }

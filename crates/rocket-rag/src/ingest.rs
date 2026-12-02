@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::{DirEntry, WalkDir};
 
@@ -30,9 +30,27 @@ const EXCLUDED_DIRS: &[&str] = &[
     "coverage",
     ".cache",
     ".qa",
+    ".expo",
+    ".nuxt",
+    ".svelte-kit",
+    ".parcel-cache",
+    "storybook-static",
+    "android",
+    "ios",
 ];
 
-const EXCLUDED_FILES: &[&str] = &["package-lock.json", "routeTree.gen.ts"];
+const EXCLUDED_FILES: &[&str] = &[
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "Cargo.lock",
+    "routeTree.gen.ts",
+];
+
+/// Batch size per SQLite WAL transaction so large repos commit in a handful of
+/// fast transactions instead of one fsync per file.
+const TX_BATCH_SIZE: usize = 250;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,9 +102,30 @@ fn should_descend(entry: &DirEntry) -> bool {
     !EXCLUDED_DIRS.contains(&name.as_ref())
 }
 
-fn normalize_doc_path(p: &Path) -> String {
-    let canonical = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let s = canonical.to_string_lossy().into_owned();
+/// Canonicalizes a root folder once (stripping Windows `\\?\` prefix).
+fn canonical_root(p: &Path) -> PathBuf {
+    let c = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = c.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        c
+    }
+}
+
+/// Pure in-memory lexical path normalization (resolves `.` and `..`, zero filesystem syscalls).
+fn lexical_clean(path: &Path) -> String {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    let s = out.to_string_lossy();
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
 }
 
@@ -106,27 +145,37 @@ struct ExistingDoc {
     deleted_at: Option<i64>,
 }
 
+struct PreparedDoc {
+    doc_path: String,
+    content_hash: String,
+    existing_id: Option<i64>,
+    parsed: ParsedDocument,
+}
+
 struct PendingDocLinks {
     doc_path: String,
     chunk_ids: Vec<i64>,
     links: Vec<ParsedLink>,
 }
 
-/// Synchronously indexes all watched folders for `project_id` into SQLite + FTS5
-/// (Phase 1 fast path: 0 ML RAM, SHA-256 short-circuit, project-scoped link resolution).
+/// Synchronously indexes all watched folders for `project_id` into SQLite + FTS5.
+/// Uses canonicalized roots + lexical path joining (zero per-file Win32 canonicalize),
+/// SHA-256 skip, and batched WAL transactions (250 docs/tx) for sub-second monorepo syncs.
 pub fn sync_project(db: &mut RocketDb, project_id: i64) -> Result<SyncResultDto> {
     let started = std::time::Instant::now();
     let folders = db.list_watched_folders(project_id)?;
 
-    let mut discovered: Vec<(PathBuf, String, bool)> = Vec::new(); // (path, ext, is_md)
+    // 1. Discover files (canonicalize each root once; no per-file canonicalize syscalls).
+    let mut discovered: Vec<(PathBuf, String, String, bool)> = Vec::new(); // (full_path, doc_path, ext, is_md)
     let mut seen_paths: HashSet<String> = HashSet::new();
 
     for folder in &folders {
-        let root = Path::new(&folder.path);
-        if !root.is_dir() {
+        let raw_root = Path::new(&folder.path);
+        if !raw_root.is_dir() {
             continue;
         }
-        for entry in WalkDir::new(root)
+        let root = canonical_root(raw_root);
+        for entry in WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
             .filter_entry(should_descend)
@@ -157,14 +206,14 @@ pub fn sync_project(db: &mut RocketDb, project_id: i64) -> Result<SyncResultDto>
                     }
                 }
             }
-            let norm = normalize_doc_path(entry.path());
-            if seen_paths.insert(norm) {
-                discovered.push((entry.path().to_path_buf(), ext, is_md));
+            let doc_path = entry.path().to_string_lossy().into_owned();
+            if seen_paths.insert(doc_path.clone()) {
+                discovered.push((entry.path().to_path_buf(), doc_path, ext, is_md));
             }
         }
     }
 
-    // Load existing docs for this project.
+    // 2. Load existing docs for SHA-256 short-circuit.
     let existing_docs: Vec<ExistingDoc> = {
         let mut stmt = db.conn().prepare(
             "SELECT id, path, content_hash, deleted_at FROM documents WHERE project_id = ?1",
@@ -185,78 +234,154 @@ pub fn sync_project(db: &mut RocketDb, project_id: i64) -> Result<SyncResultDto>
         .map(|d| (d.path.clone(), d))
         .collect();
 
-    let mut documents_indexed = 0usize;
+    // 3. Read, hash, and parse changed files outside any SQLite transaction.
+    let mut prepared: Vec<PreparedDoc> = Vec::new();
     let mut documents_skipped = 0usize;
-    let mut chunks_indexed = 0usize;
-    let mut pending_links: Vec<PendingDocLinks> = Vec::new();
-    let mut active_local_paths: HashSet<String> = HashSet::new();
+    let mut active_local_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
 
-    for (file_path, ext, is_md) in &discovered {
-        let doc_path = normalize_doc_path(file_path);
+    for (file_path, doc_path, ext, is_md) in &discovered {
         active_local_paths.insert(doc_path.clone());
-
         let Ok(raw) = fs::read_to_string(file_path) else {
             continue;
         };
         let content_hash = sha256_hex(&raw);
-        if let Some(ex) = existing_by_path.get(&doc_path) {
+        if let Some(ex) = existing_by_path.get(doc_path) {
             if ex.deleted_at.is_none() && ex.content_hash == content_hash {
                 documents_skipped += 1;
                 continue;
             }
         }
-
         let file_name = file_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("document");
-        let parsed: ParsedDocument = if *is_md {
+        let parsed = if *is_md {
             parse_markdown(&raw, file_name)
         } else {
             parse_code(&raw, file_name, ext)
         };
-
-        let chunk_ids = upsert_document(
-            db,
-            project_id,
-            &doc_path,
-            &content_hash,
-            &parsed,
-            existing_by_path.get(&doc_path).map(|e| e.id),
-        )?;
-        chunks_indexed += chunk_ids.len();
-        documents_indexed += 1;
-        pending_links.push(PendingDocLinks {
-            doc_path,
-            chunk_ids,
-            links: parsed.links,
+        prepared.push(PreparedDoc {
+            doc_path: doc_path.clone(),
+            content_hash,
+            existing_id: existing_by_path.get(doc_path).map(|e| e.id),
+            parsed,
         });
     }
 
-    // Tombstone missing non-virtual local docs and drop their FTS entries.
-    let mut documents_tombstoned = 0usize;
+    // 4. Write documents + chunks + FTS5 in fast batched transactions (250 docs/tx).
+    let documents_indexed = prepared.len();
+    let mut chunks_indexed = 0usize;
+    let mut pending_links: Vec<PendingDocLinks> = Vec::with_capacity(prepared.len());
     let now = now_ms();
-    {
+
+    for batch in prepared.chunks(TX_BATCH_SIZE) {
         let tx = db.conn_mut().transaction()?;
-        for ex in &existing_docs {
-            if ex.deleted_at.is_some() || is_virtual_path(&ex.path) {
-                continue;
+        {
+            let mut del_fts = tx.prepare_cached(
+                "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE document_id = ?1)",
+            )?;
+            let mut del_chunks = tx.prepare_cached("DELETE FROM chunks WHERE document_id = ?1")?;
+            let mut upd_doc = tx.prepare_cached(
+                "UPDATE documents
+                 SET title = ?1, content_hash = ?2, frontmatter = ?3, q_value = ?4,
+                     access_count = ?5, updated_at = ?6, deleted_at = NULL
+                 WHERE id = ?7",
+            )?;
+            let mut ins_doc = tx.prepare_cached(
+                "INSERT INTO documents (project_id, path, title, content_hash, frontmatter, q_value, access_count, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+            )?;
+            let mut ins_chunk = tx.prepare_cached(
+                "INSERT INTO chunks (document_id, heading_path, order_index, content) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut ins_fts =
+                tx.prepare_cached("INSERT INTO chunks_fts (rowid, content) VALUES (?1, ?2)")?;
+
+            for item in batch {
+                let doc_id = if let Some(id) = item.existing_id {
+                    del_fts.execute(params![id])?;
+                    del_chunks.execute(params![id])?;
+                    upd_doc.execute(params![
+                        item.parsed.title,
+                        item.content_hash,
+                        item.parsed.frontmatter_json,
+                        item.parsed.q_value,
+                        item.parsed.access_count,
+                        now,
+                        id
+                    ])?;
+                    id
+                } else {
+                    ins_doc
+                        .execute(params![
+                            project_id,
+                            item.doc_path,
+                            item.parsed.title,
+                            item.content_hash,
+                            item.parsed.frontmatter_json,
+                            item.parsed.q_value,
+                            item.parsed.access_count,
+                            now
+                        ])
+                        .with_context(|| format!("inserting document {}", item.doc_path))?;
+                    tx.last_insert_rowid()
+                };
+
+                let mut chunk_ids = Vec::with_capacity(item.parsed.chunks.len());
+                for chunk in &item.parsed.chunks {
+                    ins_chunk.execute(params![
+                        doc_id,
+                        chunk.heading_path,
+                        chunk.order_index as i64,
+                        chunk.content
+                    ])?;
+                    let cid = tx.last_insert_rowid();
+                    ins_fts.execute(params![cid, chunk.content])?;
+                    chunk_ids.push(cid);
+                }
+                chunks_indexed += chunk_ids.len();
+                if !item.parsed.links.is_empty() {
+                    pending_links.push(PendingDocLinks {
+                        doc_path: item.doc_path.clone(),
+                        chunk_ids,
+                        links: item.parsed.links.clone(),
+                    });
+                }
             }
-            if !active_local_paths.contains(&ex.path) {
-                tx.execute(
-                    "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE document_id = ?1)",
-                    params![ex.id],
-                )?;
-                tx.execute(
-                    "UPDATE documents SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
-                    params![now, ex.id],
-                )?;
+        }
+        tx.commit()?;
+    }
+
+    // 5. Tombstone missing non-virtual local docs in one transaction.
+    let mut documents_tombstoned = 0usize;
+    let to_tombstone: Vec<i64> = existing_docs
+        .iter()
+        .filter(|ex| {
+            ex.deleted_at.is_none()
+                && !is_virtual_path(&ex.path)
+                && !active_local_paths.contains(&ex.path)
+        })
+        .map(|ex| ex.id)
+        .collect();
+    if !to_tombstone.is_empty() {
+        let tx = db.conn_mut().transaction()?;
+        {
+            let mut del_fts = tx.prepare_cached(
+                "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE document_id = ?1)",
+            )?;
+            let mut tomb = tx.prepare_cached(
+                "UPDATE documents SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+            )?;
+            for id in to_tombstone {
+                del_fts.execute(params![id])?;
+                tomb.execute(params![now, id])?;
                 documents_tombstoned += 1;
             }
         }
         tx.commit()?;
     }
 
+    // 6. Resolve links in memory (zero filesystem syscalls) and insert in one transaction.
     let links_resolved = resolve_pending_links(db, project_id, &pending_links)?;
 
     db.conn().execute(
@@ -276,76 +401,6 @@ pub fn sync_project(db: &mut RocketDb, project_id: i64) -> Result<SyncResultDto>
     })
 }
 
-fn upsert_document(
-    db: &mut RocketDb,
-    project_id: i64,
-    doc_path: &str,
-    content_hash: &str,
-    parsed: &ParsedDocument,
-    existing_id: Option<i64>,
-) -> Result<Vec<i64>> {
-    let now = now_ms();
-    let tx = db.conn_mut().transaction()?;
-
-    let doc_id = if let Some(id) = existing_id {
-        tx.execute(
-            "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE document_id = ?1)",
-            params![id],
-        )?;
-        tx.execute("DELETE FROM chunks WHERE document_id = ?1", params![id])?;
-        tx.execute(
-            "UPDATE documents
-             SET title = ?1, content_hash = ?2, frontmatter = ?3, q_value = ?4,
-                 access_count = ?5, updated_at = ?6, deleted_at = NULL
-             WHERE id = ?7",
-            params![
-                parsed.title,
-                content_hash,
-                parsed.frontmatter_json,
-                parsed.q_value,
-                parsed.access_count,
-                now,
-                id
-            ],
-        )?;
-        id
-    } else {
-        tx.execute(
-            "INSERT INTO documents (project_id, path, title, content_hash, frontmatter, q_value, access_count, updated_at, deleted_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
-            params![
-                project_id,
-                doc_path,
-                parsed.title,
-                content_hash,
-                parsed.frontmatter_json,
-                parsed.q_value,
-                parsed.access_count,
-                now
-            ],
-        )
-        .with_context(|| format!("inserting document {doc_path}"))?;
-        tx.last_insert_rowid()
-    };
-
-    let mut chunk_ids = Vec::with_capacity(parsed.chunks.len());
-    for chunk in &parsed.chunks {
-        tx.execute(
-            "INSERT INTO chunks (document_id, heading_path, order_index, content) VALUES (?1, ?2, ?3, ?4)",
-            params![doc_id, chunk.heading_path, chunk.order_index as i64, chunk.content],
-        )?;
-        let cid = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO chunks_fts (rowid, content) VALUES (?1, ?2)",
-            params![cid, chunk.content],
-        )?;
-        chunk_ids.push(cid);
-    }
-
-    tx.commit()?;
-    Ok(chunk_ids)
-}
-
 fn resolve_pending_links(
     db: &mut RocketDb,
     project_id: i64,
@@ -355,7 +410,6 @@ fn resolve_pending_links(
         return Ok(0);
     }
 
-    // Build project-scoped lookup maps (strictly within project_id).
     let mut by_exact_lower: HashMap<String, i64> = HashMap::new();
     let mut by_norm_key: HashMap<String, i64> = HashMap::new();
     {
@@ -380,32 +434,34 @@ fn resolve_pending_links(
 
     let mut resolved_count = 0usize;
     let tx = db.conn_mut().transaction()?;
-    for entry in pending {
-        let base_dir = Path::new(&entry.doc_path).parent();
-        for link in &entry.links {
-            let Some(&source_chunk_id) = entry.chunk_ids.get(link.chunk_index) else {
-                continue;
-            };
-            let target_doc_id = resolve_target_id(
-                base_dir,
-                &link.target,
-                &by_exact_lower,
-                &by_norm_key,
-            );
-            if target_doc_id.is_some() {
-                resolved_count += 1;
-            }
-            tx.execute(
-                "INSERT INTO links (source_chunk_id, target_path, target_document_id, link_type, raw_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
+    {
+        let mut ins = tx.prepare_cached(
+            "INSERT INTO links (source_chunk_id, target_path, target_document_id, link_type, raw_text)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for entry in pending {
+            let base_dir = Path::new(&entry.doc_path).parent();
+            for link in &entry.links {
+                let Some(&source_chunk_id) = entry.chunk_ids.get(link.chunk_index) else {
+                    continue;
+                };
+                let target_doc_id = resolve_target_id(
+                    base_dir,
+                    &link.target,
+                    &by_exact_lower,
+                    &by_norm_key,
+                );
+                if target_doc_id.is_some() {
+                    resolved_count += 1;
+                }
+                ins.execute(params![
                     source_chunk_id,
                     link.target,
                     target_doc_id,
                     link.link_type,
                     link.raw_text
-                ],
-            )?;
+                ])?;
+            }
         }
     }
     tx.commit()?;
@@ -428,7 +484,7 @@ fn resolve_target_id(
                 candidate.with_extension("tsx"),
                 candidate.with_extension("rs"),
             ] {
-                let norm = normalize_doc_path(&try_path).replace('\\', "/").to_lowercase();
+                let norm = lexical_clean(&try_path).replace('\\', "/").to_lowercase();
                 if let Some(&id) = by_exact_lower.get(&norm) {
                     return Some(id);
                 }

@@ -145,21 +145,40 @@ pub fn list_notes(
     params.push(rusqlite::types::Value::Integer(limit as i64));
 
     let sql = format!(
-        "SELECT
+        "WITH
+            out_deg AS (
+                SELECT c.document_id AS doc_id, COUNT(DISTINCT l.target_document_id) AS cnt
+                FROM links l
+                JOIN chunks c ON c.id = l.source_chunk_id
+                WHERE l.target_document_id IS NOT NULL AND l.target_document_id != c.document_id
+                GROUP BY c.document_id
+            ),
+            in_deg AS (
+                SELECT l.target_document_id AS doc_id, COUNT(DISTINCT c.document_id) AS cnt
+                FROM links l
+                JOIN chunks c ON c.id = l.source_chunk_id
+                WHERE l.target_document_id IS NOT NULL AND l.target_document_id != c.document_id
+                GROUP BY l.target_document_id
+            ),
+            chunk_cnt AS (
+                SELECT document_id AS doc_id, COUNT(*) AS cnt
+                FROM chunks
+                GROUP BY document_id
+            )
+         SELECT
             d.id, d.title, d.path, d.frontmatter, d.q_value, d.access_count,
             d.project_id, p.name,
-            (SELECT COUNT(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count,
-            (SELECT COUNT(DISTINCT l.target_document_id)
-             FROM links l JOIN chunks c ON c.id = l.source_chunk_id
-             WHERE c.document_id = d.id AND l.target_document_id IS NOT NULL AND l.target_document_id != d.id) AS out_cnt,
-            (SELECT COUNT(DISTINCT c.document_id)
-             FROM links l JOIN chunks c ON c.id = l.source_chunk_id
-             WHERE l.target_document_id = d.id AND c.document_id != d.id) AS in_cnt,
+            COALESCE(cc.cnt, 0) AS chunk_count,
+            COALESCE(od.cnt, 0) AS out_cnt,
+            COALESCE(idg.cnt, 0) AS in_cnt,
             COALESCE((SELECT content FROM chunks c WHERE c.document_id = d.id ORDER BY c.order_index ASC LIMIT 1), '') AS first_chunk
          FROM documents d
          JOIN projects p ON p.id = d.project_id
+         LEFT JOIN chunk_cnt cc ON cc.doc_id = d.id
+         LEFT JOIN out_deg od ON od.doc_id = d.id
+         LEFT JOIN in_deg idg ON idg.doc_id = d.id
          WHERE d.deleted_at IS NULL AND {scope_sql} {filter_clause}
-         ORDER BY (out_cnt + in_cnt) DESC, d.q_value DESC, d.updated_at DESC
+         ORDER BY (COALESCE(od.cnt, 0) + COALESCE(idg.cnt, 0)) DESC, d.q_value DESC, d.updated_at DESC
          LIMIT ?"
     );
 

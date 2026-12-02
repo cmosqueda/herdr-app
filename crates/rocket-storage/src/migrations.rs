@@ -113,9 +113,12 @@ pub fn run_migrations(conn: &mut Connection) -> Result<usize> {
     }
 
     conn.execute_batch(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(content, tokenize = 'porter unicode61');",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(content, tokenize = 'porter unicode61');
+         CREATE INDEX IF NOT EXISTS links_source_chunk_idx ON links (source_chunk_id);
+         CREATE INDEX IF NOT EXISTS links_target_doc_idx ON links (target_document_id);
+         CREATE INDEX IF NOT EXISTS chunks_doc_order_idx ON chunks (document_id, order_index);",
     )
-    .context("ensuring chunks_fts virtual table")?;
+    .context("ensuring chunks_fts and performance indexes")?;
 
     Ok(applied)
 }

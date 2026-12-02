@@ -362,13 +362,21 @@ pub fn module() -> HostModule {
         })
         .async_function("syncProject", |a| {
             let project_id = arg_i64(a.get(0), "projectId")?;
+            // Capture DB coordinates under the lock for <1 us, then release the
+            // lock and open a separate SQLite WAL connection on a background
+            // thread so UI reads (`status`, `search`, `listNotes`) NEVER block.
+            let coords = with_db(|db| {
+                let s = db.status()?;
+                Ok((PathBuf::from(s.data_dir), s.source, s.retrieval_mode))
+            })?;
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
-                let res = with_db(|db| {
-                    let sync = sync_project(db, project_id)?;
-                    let status = db.status()?;
-                    Ok((sync, status.retrieval_mode, status.data_dir))
-                });
+                let (data_dir, source, mode) = coords;
+                let dir_str = data_dir.to_string_lossy().into_owned();
+                let res = RocketDb::open(data_dir, source, mode)
+                    .and_then(|mut bg_db| sync_project(&mut bg_db, project_id))
+                    .map(|sync| (sync, mode, dir_str))
+                    .map_err(|e| HostError::new(e.to_string()));
                 let _ = tx.send_blocking(res);
             });
             Ok(async move {
@@ -425,22 +433,27 @@ pub fn module() -> HostModule {
             let question = a.string(1)?.to_owned();
             let scope = SearchScope::from_str_lossy(opt_str(a.get(2)).as_deref(), SearchScope::Linked);
             let conversation_id = opt_i64(a.get(3));
+            let coords = with_db(|db| {
+                let s = db.status()?;
+                Ok((PathBuf::from(s.data_dir), s.source, s.retrieval_mode))
+            })?;
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
+                let (data_dir, source, mode) = coords;
                 let res = (|| -> std::result::Result<rocket_rag::AskResultDto, HostError> {
-                    let mode = with_db(|db| Ok(db.status()?.retrieval_mode))?;
                     let qvec = embed_query_if_enabled(mode, &question);
-                    with_db(|db| {
-                        ask_question(
-                            db,
-                            project_id,
-                            scope,
-                            &question,
-                            conversation_id,
-                            qvec.as_ref().map(|(v, _)| v.as_slice()),
-                            qvec.as_ref().map(|(_, m)| *m),
-                        )
-                    })
+                    let mut bg_db = RocketDb::open(data_dir, source, mode)
+                        .map_err(|e| HostError::new(e.to_string()))?;
+                    ask_question(
+                        &mut bg_db,
+                        project_id,
+                        scope,
+                        &question,
+                        conversation_id,
+                        qvec.as_ref().map(|(v, _)| v.as_slice()),
+                        qvec.as_ref().map(|(_, m)| *m),
+                    )
+                    .map_err(|e| HostError::new(e.to_string()))
                 })();
                 let _ = tx.send_blocking(res);
             });

@@ -78,9 +78,10 @@ export default class RocketKnowledgePanel extends View {
 
   ensureActiveProject(cx) {
     try {
+      const folder = activeFolder();
+      if (this.project && (!folder || folder === this.lastFolder)) return;
       const st = rocket.status();
       if (!st?.ready) return;
-      const folder = activeFolder();
       if (folder && folder !== this.lastFolder) {
         this.lastFolder = folder;
         this.project = rocket.ensureProjectForFolder(folder);
