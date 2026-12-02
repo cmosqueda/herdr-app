@@ -61,6 +61,18 @@ export default class RocketStoragePanel extends View {
     });
   }
 
+  setMode(mode, cx) {
+    if (this.busy || !this.status?.dataDir) return;
+    try {
+      rocket.setDataDir(this.status.dataDir, mode);
+      this.refresh();
+      this.message = `Retrieval mode set to ${mode}.`;
+    } catch (e) {
+      this.error = String(e?.message ?? e);
+    }
+    cx.notify();
+  }
+
   compact(cx) {
     if (this.busy) return;
     try {
@@ -122,6 +134,32 @@ export default class RocketStoragePanel extends View {
               .text_color(t.muted)
               .child(
                 `Mode: ${s?.retrievalMode ?? "fts_only"} · Source: ${s?.source ?? "—"} · SQLite cache cap: 8 MB`
+              )
+          )
+          .child(
+            h_flex()
+              .gap(6)
+              .pt(4)
+              .children(
+                [
+                  ["fts_only", "Ultra-light (FTS5)"],
+                  ["hybrid_light", "Hybrid Light"],
+                  ["hybrid_accurate", "Hybrid Accurate"],
+                ].map(([id, label]) => {
+                  const active = (s?.retrievalMode ?? "fts_only") === id;
+                  return div()
+                    .px(9)
+                    .py(4)
+                    .rounded(6)
+                    .border_1()
+                    .border_color(active ? t.accent : t.border)
+                    .bg(active ? t.background : t.raised)
+                    .text_color(active ? t.foreground : t.muted)
+                    .cursor_pointer()
+                    .text_size(11.5)
+                    .on_click((_ev, cx) => this.setMode(id, cx))
+                    .child(label);
+                })
               )
           )
           .child(
