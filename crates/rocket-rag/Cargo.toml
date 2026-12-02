@@ -1,0 +1,18 @@
+[package]
+name = "rocket-rag"
+description = "Lightweight local-first Markdown/code indexer, FTS5 + RRF + 2-hop hybrid search, Linked Notes, and grounded Ask for Rocket ADE."
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+regex = "1"
+reqwest = { package = "gpui-pre-reqwest", version = "=0.12.15", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+rocket-storage = { path = "../rocket-storage" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+walkdir = "2.5"

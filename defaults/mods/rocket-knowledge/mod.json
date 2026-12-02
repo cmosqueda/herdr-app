@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "Rocket Knowledge",
+  "palette": [
+    {
+      "title": "Rocket: Knowledge Panel (Search, Linked Notes & Ask)",
+      "group": "Rocket",
+      "command": "layout.select",
+      "args": { "stack": "panel-body", "child": "knowledge" },
+      "words": "rocket rag search ask linked notes neighbors knowledge"
+    }
+  ]
+}

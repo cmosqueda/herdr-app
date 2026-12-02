@@ -3712,6 +3712,8 @@ dependencies = [
  "png 0.17.16",
  "raw-window-handle",
  "regex",
+ "rocket-embed",
+ "rocket-rag",
  "rocket-storage",
  "serde",
  "serde_json",
@@ -7110,6 +7112,44 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rocket-embed"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rocket-storage",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rocket-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rocket-rag",
+ "rocket-storage",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rocket-rag"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui-pre-reqwest",
+ "regex",
+ "rocket-storage",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "walkdir",
 ]
 
 [[package]]

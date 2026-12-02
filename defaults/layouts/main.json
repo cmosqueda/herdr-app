@@ -402,6 +402,16 @@
                               "bare": true
                             }
                           }
+                        },
+                        {
+                          "id": "knowledge",
+                          "type": "block",
+                          "content": {
+                            "mod": "rocket-knowledge",
+                            "props": {
+                              "bare": true
+                            }
+                          }
                         }
                       ]
                     }

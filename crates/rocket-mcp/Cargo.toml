@@ -1,0 +1,15 @@
+[package]
+name = "rocket-mcp"
+description = "Lightweight native Rust stdio MCP server for Rocket ADE (~5 MB RAM, zero Node.js)."
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+rocket-rag = { path = "../rocket-rag" }
+rocket-storage = { path = "../rocket-storage" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

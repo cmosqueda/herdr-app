@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ghostty-sys", "crates/herdr-shell", "crates/rocket-storage"]
+members = ["crates/ghostty-sys", "crates/herdr-shell", "crates/rocket-storage", "crates/rocket-rag", "crates/rocket-embed", "crates/rocket-mcp"]
 exclude = ["crates/herdr-shell/rquickjs-compat", "vendor/gpui-kit", "vendor/gpui-pre", "vendor/gpui-pre-wgpu", "vendor/gpui-pre-apple", "vendor/gpui-pre-linux", "vendor/gpui-pre-macos", "vendor/gpui-pre-windows", "vendor/quickjs-jit-runtime", "vendor/zed-xim", "vendor/xim-ctext"]
 resolver = "2"
 
@@ -21,6 +21,8 @@ gpui = { package = "gpui-pre", version = "=0.3.14", features = ["render-to-image
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
 herdr-shell = { path = "crates/herdr-shell" }
 rocket-storage = { path = "crates/rocket-storage" }
+rocket-rag = { path = "crates/rocket-rag" }
+rocket-embed = { path = "crates/rocket-embed" }
 gpui-base = { path = "vendor/gpui-kit/crates/base" }
 anyhow = "1"
 async-channel = "2"

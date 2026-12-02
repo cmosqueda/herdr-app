@@ -1,21 +1,126 @@
 //! In-process Rust `HostModule` (`import * as rocket from "rocket"`) backed by
-//! `rocket-storage`. Zero HTTP server, zero WebSockets, zero Node.js.
+//! `rocket-storage`, `rocket-rag`, and on-demand `rocket-embed`. Zero HTTP server,
+//! zero WebSockets, zero Node.js.
 
 use crate::mods::{from_host, to_host};
 use anyhow::{Result, anyhow};
 use herdr_shell::{HostError, HostModule, HostValue};
+use rocket_embed::{DEFAULT_LIGHT_MODEL, WorkerRequest, WorkerResponse};
+use rocket_rag::{
+    SearchScope, ask_question, delete_conversation, get_conversation_turns, get_document_detail,
+    get_note_neighbors, list_conversations, list_notes, search_by_document, sync_project,
+};
 use rocket_storage::{
     BootstrapConfig, DataDirSource, RetrievalMode, RocketDb, StorageStatusDto, SystemPaths,
     check_writable, resolve_data_dir, write_bootstrap,
 };
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 static STORE: OnceLock<Mutex<Option<RocketDb>>> = OnceLock::new();
+static EMBED_WORKER: OnceLock<Mutex<Option<EmbedClient>>> = OnceLock::new();
 
 fn store() -> &'static Mutex<Option<RocketDb>> {
     STORE.get_or_init(|| Mutex::new(None))
+}
+
+fn embed_slot() -> &'static Mutex<Option<EmbedClient>> {
+    EMBED_WORKER.get_or_init(|| Mutex::new(None))
+}
+
+struct EmbedClient {
+    child: Child,
+}
+
+impl EmbedClient {
+    fn binary_path() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        let name = if cfg!(windows) {
+            "rocket-embed.exe"
+        } else {
+            "rocket-embed"
+        };
+        let candidate = dir.join(name);
+        candidate.is_file().then_some(candidate)
+    }
+
+    fn spawn() -> Option<Self> {
+        let bin = Self::binary_path()?;
+        let mut cmd = Command::new(bin);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = cmd.spawn().ok()?;
+        Some(Self { child })
+    }
+
+    fn call(&mut self, req: &WorkerRequest) -> Option<WorkerResponse> {
+        // If worker already self-exited after idle timeout, respawn lazily.
+        if self.child.try_wait().ok().flatten().is_some() {
+            *self = Self::spawn()?;
+        }
+        let stdin = self.child.stdin.as_mut()?;
+        let line = serde_json::to_string(req).ok()?;
+        writeln!(stdin, "{line}").ok()?;
+        stdin.flush().ok()?;
+        let stdout = self.child.stdout.as_mut()?;
+        let mut reader = BufReader::new(stdout);
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).ok()?;
+        serde_json::from_str::<WorkerResponse>(resp_line.trim()).ok()
+    }
+}
+
+/// Calls the ephemeral `rocket-embed` worker if `retrieval_mode != fts_only`.
+/// Never spawns a worker in `fts_only` mode (0 MB ML RAM).
+fn embed_query_if_enabled(mode: RetrievalMode, query: &str) -> Option<(Vec<f32>, &'static str)> {
+    if mode == RetrievalMode::FtsOnly {
+        return None;
+    }
+    let mut guard = embed_slot().lock().ok()?;
+    if guard.is_none() {
+        *guard = EmbedClient::spawn();
+    }
+    let client = guard.as_mut()?;
+    let resp = client.call(&WorkerRequest::EmbedQuery {
+        text: query.to_owned(),
+    })?;
+    if resp.ok {
+        resp.vector.map(|v| (v, DEFAULT_LIGHT_MODEL))
+    } else {
+        None
+    }
+}
+
+fn kick_embed_pending_if_enabled(mode: RetrievalMode, data_dir: String) {
+    if mode == RetrievalMode::FtsOnly {
+        return;
+    }
+    std::thread::spawn(move || {
+        let Ok(mut guard) = embed_slot().lock() else {
+            return;
+        };
+        if guard.is_none() {
+            *guard = EmbedClient::spawn();
+        }
+        let Some(client) = guard.as_mut() else {
+            return;
+        };
+        let _ = client.call(&WorkerRequest::EmbedPending {
+            data_dir,
+            batch: 32,
+        });
+    });
 }
 
 /// Initializes the shared `RocketDb` using the 4-tier `resolve_data_dir()` contract.
@@ -63,6 +168,20 @@ fn arg_i64(v: Option<&HostValue>, name: &str) -> std::result::Result<i64, HostEr
     match v {
         Some(HostValue::Number(n)) if n.is_finite() => Ok(*n as i64),
         _ => Err(HostError::new(format!("missing numeric argument `{name}`"))),
+    }
+}
+
+fn opt_i64(v: Option<&HostValue>) -> Option<i64> {
+    match v {
+        Some(HostValue::Number(n)) if n.is_finite() => Some(*n as i64),
+        _ => None,
+    }
+}
+
+fn opt_str(v: Option<&HostValue>) -> Option<String> {
+    match v {
+        Some(HostValue::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => None,
     }
 }
 
@@ -165,15 +284,10 @@ pub fn module() -> HostModule {
         })
         .function("setDataDir", |a| {
             let raw_dir = a.string(0)?.to_owned();
-            let mode = a
-                .get(1)
-                .and_then(|v| match v {
-                    HostValue::Str(s) => Some(RetrievalMode::from_str_lossy(s)),
-                    _ => None,
-                })
+            let mode = opt_str(a.get(1))
+                .map(|s| RetrievalMode::from_str_lossy(&s))
                 .unwrap_or_else(|| resolve_data_dir().retrieval_mode);
-            let verified = check_writable(std::path::Path::new(&raw_dir))
-                .map_err(HostError::new)?;
+            let verified = check_writable(Path::new(&raw_dir)).map_err(HostError::new)?;
             let sys = SystemPaths::from_env();
             write_bootstrap(
                 &sys,
@@ -189,13 +303,7 @@ pub fn module() -> HostModule {
             to_json_host(&status)
         })
         .async_function("pickFolder", |a| {
-            let prompt = a
-                .get(0)
-                .and_then(|v| match v {
-                    HostValue::Str(s) if !s.trim().is_empty() => Some(s.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "Choose folder".to_owned());
+            let prompt = opt_str(a.get(0)).unwrap_or_else(|| "Choose folder".to_owned());
             let picked = herdr_shell::with_current_app(|cx| {
                 cx.prompt_for_paths(gpui::PathPromptOptions {
                     files: false,
@@ -217,5 +325,146 @@ pub fn module() -> HostModule {
                     _ => Ok(HostValue::Null),
                 }
             })
+        })
+        // ---- Phase 2: Lightweight RAG, Linked Notes & Ask ----
+        .function("ensureProjectForFolder", |a| {
+            let raw_folder = a.string(0)?.to_owned();
+            let p = Path::new(&raw_folder);
+            if !p.is_dir() {
+                return Err(HostError::new(format!("Folder does not exist: {raw_folder}")));
+            }
+            let norm = std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_owned();
+            let norm_lower = norm.replace('\\', "/").to_lowercase();
+
+            let proj = with_db(|db| {
+                for project in db.list_projects()? {
+                    for f in db.list_watched_folders(project.id)? {
+                        if f.path.replace('\\', "/").to_lowercase() == norm_lower {
+                            return Ok(project);
+                        }
+                    }
+                }
+                let name = Path::new(&norm)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Workspace")
+                    .to_owned();
+                let created = db.create_project(&name)?;
+                db.add_watched_folder(created.id, &norm)?;
+                Ok(created)
+            })?;
+            to_json_host(&proj)
+        })
+        .async_function("syncProject", |a| {
+            let project_id = arg_i64(a.get(0), "projectId")?;
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let res = with_db(|db| {
+                    let sync = sync_project(db, project_id)?;
+                    let status = db.status()?;
+                    Ok((sync, status.retrieval_mode, status.data_dir))
+                });
+                let _ = tx.send_blocking(res);
+            });
+            Ok(async move {
+                let res = rx
+                    .recv()
+                    .await
+                    .map_err(|e| HostError::new(e.to_string()))??;
+                let (sync, mode, data_dir) = res;
+                kick_embed_pending_if_enabled(mode, data_dir);
+                to_json_host(&sync)
+            })
+        })
+        .function("search", |a| {
+            let project_id = opt_i64(a.get(0));
+            let query = a.string(1)?.to_owned();
+            let scope = SearchScope::from_str_lossy(opt_str(a.get(2)).as_deref(), SearchScope::Linked);
+            let limit = opt_i64(a.get(3)).unwrap_or(20).clamp(1, 50) as usize;
+            let mode = with_db(|db| Ok(db.status()?.retrieval_mode))?;
+            let qvec = embed_query_if_enabled(mode, &query);
+            let hits = with_db(|db| {
+                search_by_document(
+                    db,
+                    project_id,
+                    scope,
+                    &query,
+                    limit,
+                    qvec.as_ref().map(|(v, _)| v.as_slice()),
+                    qvec.as_ref().map(|(_, m)| *m),
+                )
+            })?;
+            to_json_host(&hits)
+        })
+        .function("listNotes", |a| {
+            let project_id = opt_i64(a.get(0));
+            let scope = SearchScope::from_str_lossy(opt_str(a.get(1)).as_deref(), SearchScope::Project);
+            let filter = opt_str(a.get(2));
+            let limit = opt_i64(a.get(3)).unwrap_or(60).clamp(1, 300) as usize;
+            let notes = with_db(|db| list_notes(db, project_id, scope, filter.as_deref(), limit))?;
+            to_json_host(&notes)
+        })
+        .function("noteNeighbors", |a| {
+            let doc_id = arg_i64(a.get(0), "documentId")?;
+            let scope = SearchScope::from_str_lossy(opt_str(a.get(1)).as_deref(), SearchScope::Project);
+            let neighbors = with_db(|db| get_note_neighbors(db, doc_id, scope))?;
+            to_json_host(&neighbors)
+        })
+        .function("getDocument", |a| {
+            let doc_id = arg_i64(a.get(0), "documentId")?;
+            let detail = with_db(|db| get_document_detail(db, doc_id))?;
+            to_json_host(&detail)
+        })
+        .async_function("ask", |a| {
+            let project_id = arg_i64(a.get(0), "projectId")?;
+            let question = a.string(1)?.to_owned();
+            let scope = SearchScope::from_str_lossy(opt_str(a.get(2)).as_deref(), SearchScope::Linked);
+            let conversation_id = opt_i64(a.get(3));
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let res = (|| -> std::result::Result<rocket_rag::AskResultDto, HostError> {
+                    let mode = with_db(|db| Ok(db.status()?.retrieval_mode))?;
+                    let qvec = embed_query_if_enabled(mode, &question);
+                    with_db(|db| {
+                        ask_question(
+                            db,
+                            project_id,
+                            scope,
+                            &question,
+                            conversation_id,
+                            qvec.as_ref().map(|(v, _)| v.as_slice()),
+                            qvec.as_ref().map(|(_, m)| *m),
+                        )
+                    })
+                })();
+                let _ = tx.send_blocking(res);
+            });
+            Ok(async move {
+                let answer = rx
+                    .recv()
+                    .await
+                    .map_err(|e| HostError::new(e.to_string()))??;
+                to_json_host(&answer)
+            })
+        })
+        .function("listConversations", |a| {
+            let project_id = arg_i64(a.get(0), "projectId")?;
+            let convs = with_db(|db| list_conversations(db, project_id))?;
+            to_json_host(&convs)
+        })
+        .function("getConversationTurns", |a| {
+            let conv_id = arg_i64(a.get(0), "conversationId")?;
+            let turns = with_db(|db| get_conversation_turns(db, conv_id))?;
+            to_json_host(&turns)
+        })
+        .function("deleteConversation", |a| {
+            let conv_id = arg_i64(a.get(0), "conversationId")?;
+            let ok = with_db(|db| delete_conversation(db, conv_id))?;
+            Ok(HostValue::Bool(ok))
         })
 }
