@@ -52,6 +52,38 @@ const EXCLUDED_FILES: &[&str] = &[
 /// fast transactions instead of one fsync per file.
 const TX_BATCH_SIZE: usize = 250;
 
+/// Hard safety cap so indexing a huge accidental directory never stalls for minutes.
+pub const MAX_FILES_PER_SYNC: usize = 5_000;
+
+/// Returns true if `path` is a filesystem root, OS directory, or the user's home
+/// directory — folders that should never be indexed as a single project.
+pub fn is_unsafe_root_dir(path: &Path) -> bool {
+    let norm = canonical_root(path);
+    if norm.parent().is_none() {
+        return true; // e.g. C:\ or /
+    }
+    let norm_lower = norm.to_string_lossy().replace('\\', "/").to_lowercase();
+    let trimmed = norm_lower.trim_end_matches('/');
+    if matches!(
+        trimmed,
+        "c:/users" | "c:/windows" | "c:/program files" | "c:/program files (x86)" | "/users" | "/home"
+    ) {
+        return true;
+    }
+    for key in ["USERPROFILE", "HOME"] {
+        if let Some(home) = std::env::var_os(key) {
+            let h = canonical_root(Path::new(&home))
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_lowercase();
+            if trimmed == h.trim_end_matches('/') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncResultDto {
@@ -171,7 +203,7 @@ pub fn sync_project(db: &mut RocketDb, project_id: i64) -> Result<SyncResultDto>
 
     for folder in &folders {
         let raw_root = Path::new(&folder.path);
-        if !raw_root.is_dir() {
+        if !raw_root.is_dir() || is_unsafe_root_dir(raw_root) {
             continue;
         }
         let root = canonical_root(raw_root);
@@ -181,6 +213,9 @@ pub fn sync_project(db: &mut RocketDb, project_id: i64) -> Result<SyncResultDto>
             .filter_entry(should_descend)
             .flatten()
         {
+            if discovered.len() >= MAX_FILES_PER_SYNC {
+                break;
+            }
             if !entry.file_type().is_file() {
                 continue;
             }

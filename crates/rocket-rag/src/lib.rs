@@ -8,7 +8,7 @@ pub use ask::{
     AskResultDto, CitationDto, ConversationDto, TurnDto, ask_question, delete_conversation,
     get_conversation_turns, list_conversations,
 };
-pub use ingest::{SyncResultDto, rebuild_fts_if_needed, sync_project};
+pub use ingest::{SyncResultDto, is_unsafe_root_dir, rebuild_fts_if_needed, sync_project};
 pub use linked_notes::{
     ChunkDto, DocumentDetailDto, LinkedNoteSummaryDto, NeighborItemDto, NoteNeighborsDto,
     get_document_detail, get_note_neighbors, list_notes,

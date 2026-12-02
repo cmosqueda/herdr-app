@@ -8,7 +8,8 @@ use herdr_shell::{HostError, HostModule, HostValue};
 use rocket_embed::{DEFAULT_LIGHT_MODEL, WorkerRequest, WorkerResponse};
 use rocket_rag::{
     SearchScope, ask_question, delete_conversation, get_conversation_turns, get_document_detail,
-    get_note_neighbors, list_conversations, list_notes, search_by_document, sync_project,
+    get_note_neighbors, is_unsafe_root_dir, list_conversations, list_notes, search_by_document,
+    sync_project,
 };
 use rocket_storage::{
     BootstrapConfig, DataDirSource, RetrievalMode, RocketDb, StorageStatusDto, SystemPaths,
@@ -326,54 +327,76 @@ pub fn module() -> HostModule {
                 }
             })
         })
-        // ---- Phase 2: Lightweight RAG, Linked Notes & Ask ----
-        .function("ensureProjectForFolder", |a| {
+        // ---- Phase 2: Lightweight RAG, Linked Notes & Ask (all non-blocking WAL background tasks) ----
+        .async_function("ensureProjectForFolder", |a| {
             let raw_folder = a.string(0)?.to_owned();
-            let p = Path::new(&raw_folder);
-            if !p.is_dir() {
-                return Err(HostError::new(format!("Folder does not exist: {raw_folder}")));
-            }
-            let norm = std::fs::canonicalize(p)
-                .unwrap_or_else(|_| p.to_path_buf())
-                .to_string_lossy()
-                .trim_start_matches(r"\\?\")
-                .to_owned();
-            let norm_lower = norm.replace('\\', "/").to_lowercase();
+            let coords = with_db(|db| Ok(db.coords()))?;
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let (data_dir, source, mode) = coords;
+                let res = (|| -> std::result::Result<Value, HostError> {
+                    let p = Path::new(&raw_folder);
+                    if !p.is_dir() {
+                        return Err(HostError::new(format!("Folder does not exist: {raw_folder}")));
+                    }
+                    if is_unsafe_root_dir(p) {
+                        return Ok(json!({
+                            "skipped": true,
+                            "reason": "Open or cd into a project folder (home and drive roots are skipped)."
+                        }));
+                    }
+                    let norm = std::fs::canonicalize(p)
+                        .unwrap_or_else(|_| p.to_path_buf())
+                        .to_string_lossy()
+                        .trim_start_matches(r"\\?\")
+                        .to_owned();
+                    let norm_lower = norm.replace('\\', "/").to_lowercase();
 
-            let proj = with_db(|db| {
-                for project in db.list_projects()? {
-                    for f in db.list_watched_folders(project.id)? {
-                        if f.path.replace('\\', "/").to_lowercase() == norm_lower {
-                            return Ok(project);
+                    let bg_db = RocketDb::open_existing(data_dir, source, mode)
+                        .map_err(|e| HostError::new(e.to_string()))?;
+                    for project in bg_db.list_projects().map_err(|e| HostError::new(e.to_string()))? {
+                        for f in bg_db
+                            .list_watched_folders(project.id)
+                            .map_err(|e| HostError::new(e.to_string()))?
+                        {
+                            if f.path.replace('\\', "/").to_lowercase() == norm_lower {
+                                return serde_json::to_value(&project)
+                                    .map_err(|e| HostError::new(e.to_string()));
+                            }
                         }
                     }
-                }
-                let name = Path::new(&norm)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Workspace")
-                    .to_owned();
-                let created = db.create_project(&name)?;
-                db.add_watched_folder(created.id, &norm)?;
-                Ok(created)
-            })?;
-            to_json_host(&proj)
+                    let name = Path::new(&norm)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Workspace")
+                        .to_owned();
+                    let created = bg_db
+                        .create_project(&name)
+                        .map_err(|e| HostError::new(e.to_string()))?;
+                    bg_db
+                        .add_watched_folder(created.id, &norm)
+                        .map_err(|e| HostError::new(e.to_string()))?;
+                    serde_json::to_value(&created).map_err(|e| HostError::new(e.to_string()))
+                })();
+                let _ = tx.send_blocking(res);
+            });
+            Ok(async move {
+                let val = rx
+                    .recv()
+                    .await
+                    .map_err(|e| HostError::new(e.to_string()))??;
+                Ok(to_host(&val))
+            })
         })
         .async_function("syncProject", |a| {
             let project_id = arg_i64(a.get(0), "projectId")?;
-            // Capture DB coordinates under the lock for <1 us, then release the
-            // lock and open a separate SQLite WAL connection on a background
-            // thread so UI reads (`status`, `search`, `listNotes`) NEVER block.
-            let coords = with_db(|db| {
-                let s = db.status()?;
-                Ok((PathBuf::from(s.data_dir), s.source, s.retrieval_mode))
-            })?;
+            let coords = with_db(|db| Ok(db.coords()))?;
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
                 let (data_dir, source, mode) = coords;
                 let dir_str = data_dir.to_string_lossy().into_owned();
-                let res = RocketDb::open(data_dir, source, mode)
+                let res = RocketDb::open_existing(data_dir, source, mode)
                     .and_then(|mut bg_db| sync_project(&mut bg_db, project_id))
                     .map(|sync| (sync, mode, dir_str))
                     .map_err(|e| HostError::new(e.to_string()));
@@ -389,60 +412,112 @@ pub fn module() -> HostModule {
                 to_json_host(&sync)
             })
         })
-        .function("search", |a| {
+        .async_function("search", |a| {
             let project_id = opt_i64(a.get(0));
             let query = a.string(1)?.to_owned();
             let scope = SearchScope::from_str_lossy(opt_str(a.get(2)).as_deref(), SearchScope::Linked);
             let limit = opt_i64(a.get(3)).unwrap_or(20).clamp(1, 50) as usize;
-            let mode = with_db(|db| Ok(db.status()?.retrieval_mode))?;
-            let qvec = embed_query_if_enabled(mode, &query);
-            let hits = with_db(|db| {
-                search_by_document(
-                    db,
-                    project_id,
-                    scope,
-                    &query,
-                    limit,
-                    qvec.as_ref().map(|(v, _)| v.as_slice()),
-                    qvec.as_ref().map(|(_, m)| *m),
-                )
-            })?;
-            to_json_host(&hits)
+            let coords = with_db(|db| Ok(db.coords()))?;
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let (data_dir, source, mode) = coords;
+                let qvec = embed_query_if_enabled(mode, &query);
+                let res = RocketDb::open_existing(data_dir, source, mode)
+                    .and_then(|bg_db| {
+                        search_by_document(
+                            &bg_db,
+                            project_id,
+                            scope,
+                            &query,
+                            limit,
+                            qvec.as_ref().map(|(v, _)| v.as_slice()),
+                            qvec.as_ref().map(|(_, m)| *m),
+                        )
+                    })
+                    .map_err(|e| HostError::new(e.to_string()));
+                let _ = tx.send_blocking(res);
+            });
+            Ok(async move {
+                let hits = rx
+                    .recv()
+                    .await
+                    .map_err(|e| HostError::new(e.to_string()))??;
+                to_json_host(&hits)
+            })
         })
-        .function("listNotes", |a| {
+        .async_function("listNotes", |a| {
             let project_id = opt_i64(a.get(0));
             let scope = SearchScope::from_str_lossy(opt_str(a.get(1)).as_deref(), SearchScope::Project);
             let filter = opt_str(a.get(2));
             let limit = opt_i64(a.get(3)).unwrap_or(60).clamp(1, 300) as usize;
-            let notes = with_db(|db| list_notes(db, project_id, scope, filter.as_deref(), limit))?;
-            to_json_host(&notes)
+            let coords = with_db(|db| Ok(db.coords()))?;
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let (data_dir, source, mode) = coords;
+                let res = RocketDb::open_existing(data_dir, source, mode)
+                    .and_then(|bg_db| list_notes(&bg_db, project_id, scope, filter.as_deref(), limit))
+                    .map_err(|e| HostError::new(e.to_string()));
+                let _ = tx.send_blocking(res);
+            });
+            Ok(async move {
+                let notes = rx
+                    .recv()
+                    .await
+                    .map_err(|e| HostError::new(e.to_string()))??;
+                to_json_host(&notes)
+            })
         })
-        .function("noteNeighbors", |a| {
+        .async_function("noteNeighbors", |a| {
             let doc_id = arg_i64(a.get(0), "documentId")?;
             let scope = SearchScope::from_str_lossy(opt_str(a.get(1)).as_deref(), SearchScope::Project);
-            let neighbors = with_db(|db| get_note_neighbors(db, doc_id, scope))?;
-            to_json_host(&neighbors)
+            let coords = with_db(|db| Ok(db.coords()))?;
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let (data_dir, source, mode) = coords;
+                let res = RocketDb::open_existing(data_dir, source, mode)
+                    .and_then(|bg_db| get_note_neighbors(&bg_db, doc_id, scope))
+                    .map_err(|e| HostError::new(e.to_string()));
+                let _ = tx.send_blocking(res);
+            });
+            Ok(async move {
+                let neighbors = rx
+                    .recv()
+                    .await
+                    .map_err(|e| HostError::new(e.to_string()))??;
+                to_json_host(&neighbors)
+            })
         })
-        .function("getDocument", |a| {
+        .async_function("getDocument", |a| {
             let doc_id = arg_i64(a.get(0), "documentId")?;
-            let detail = with_db(|db| get_document_detail(db, doc_id))?;
-            to_json_host(&detail)
+            let coords = with_db(|db| Ok(db.coords()))?;
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let (data_dir, source, mode) = coords;
+                let res = RocketDb::open_existing(data_dir, source, mode)
+                    .and_then(|bg_db| get_document_detail(&bg_db, doc_id))
+                    .map_err(|e| HostError::new(e.to_string()));
+                let _ = tx.send_blocking(res);
+            });
+            Ok(async move {
+                let detail = rx
+                    .recv()
+                    .await
+                    .map_err(|e| HostError::new(e.to_string()))??;
+                to_json_host(&detail)
+            })
         })
         .async_function("ask", |a| {
             let project_id = arg_i64(a.get(0), "projectId")?;
             let question = a.string(1)?.to_owned();
             let scope = SearchScope::from_str_lossy(opt_str(a.get(2)).as_deref(), SearchScope::Linked);
             let conversation_id = opt_i64(a.get(3));
-            let coords = with_db(|db| {
-                let s = db.status()?;
-                Ok((PathBuf::from(s.data_dir), s.source, s.retrieval_mode))
-            })?;
+            let coords = with_db(|db| Ok(db.coords()))?;
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
                 let (data_dir, source, mode) = coords;
                 let res = (|| -> std::result::Result<rocket_rag::AskResultDto, HostError> {
                     let qvec = embed_query_if_enabled(mode, &question);
-                    let mut bg_db = RocketDb::open(data_dir, source, mode)
+                    let mut bg_db = RocketDb::open_existing(data_dir, source, mode)
                         .map_err(|e| HostError::new(e.to_string()))?;
                     ask_question(
                         &mut bg_db,

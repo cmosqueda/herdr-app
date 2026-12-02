@@ -150,6 +150,42 @@ impl RocketDb {
         Ok(db)
     }
 
+    /// Lightweight WAL connection to an already-migrated database.
+    /// Executes zero DDL or write statements so concurrent readers never contend
+    /// with a background sync transaction.
+    pub fn open_existing(
+        data_dir: PathBuf,
+        source: DataDirSource,
+        retrieval_mode: RetrievalMode,
+    ) -> Result<Self> {
+        let db_path = data_dir.join(DB_FILE);
+        let conn = Connection::open(&db_path)
+            .with_context(|| format!("opening SQLite DB {}", db_path.display()))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 30000;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -8000;
+             PRAGMA mmap_size = 0;
+             PRAGMA temp_store = FILE;",
+        )
+        .context("applying SQLite read/write pragmas")?;
+
+        Ok(Self {
+            conn,
+            data_dir,
+            db_path,
+            source,
+            retrieval_mode,
+            migrations_applied: 0,
+            secrets: None,
+        })
+    }
+
+    pub fn coords(&self) -> (PathBuf, DataDirSource, RetrievalMode) {
+        (self.data_dir.clone(), self.source, self.retrieval_mode)
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }

@@ -146,39 +146,47 @@ pub fn list_notes(
 
     let sql = format!(
         "WITH
+            scoped_docs AS (
+                SELECT d.id, d.title, d.path, d.frontmatter, d.q_value, d.access_count,
+                       d.updated_at, d.project_id, p.name AS project_name
+                FROM documents d
+                JOIN projects p ON p.id = d.project_id
+                WHERE d.deleted_at IS NULL AND {scope_sql} {filter_clause}
+            ),
             out_deg AS (
                 SELECT c.document_id AS doc_id, COUNT(DISTINCT l.target_document_id) AS cnt
-                FROM links l
-                JOIN chunks c ON c.id = l.source_chunk_id
-                WHERE l.target_document_id IS NOT NULL AND l.target_document_id != c.document_id
+                FROM scoped_docs sd
+                JOIN chunks c ON c.document_id = sd.id
+                JOIN links l ON l.source_chunk_id = c.id
+                WHERE l.target_document_id IS NOT NULL AND l.target_document_id != sd.id
                 GROUP BY c.document_id
             ),
             in_deg AS (
-                SELECT l.target_document_id AS doc_id, COUNT(DISTINCT c.document_id) AS cnt
-                FROM links l
+                SELECT sd.id AS doc_id, COUNT(DISTINCT c.document_id) AS cnt
+                FROM scoped_docs sd
+                JOIN links l ON l.target_document_id = sd.id
                 JOIN chunks c ON c.id = l.source_chunk_id
-                WHERE l.target_document_id IS NOT NULL AND l.target_document_id != c.document_id
-                GROUP BY l.target_document_id
+                WHERE c.document_id != sd.id
+                GROUP BY sd.id
             ),
             chunk_cnt AS (
-                SELECT document_id AS doc_id, COUNT(*) AS cnt
-                FROM chunks
-                GROUP BY document_id
+                SELECT c.document_id AS doc_id, COUNT(*) AS cnt
+                FROM scoped_docs sd
+                JOIN chunks c ON c.document_id = sd.id
+                GROUP BY c.document_id
             )
          SELECT
-            d.id, d.title, d.path, d.frontmatter, d.q_value, d.access_count,
-            d.project_id, p.name,
+            sd.id, sd.title, sd.path, sd.frontmatter, sd.q_value, sd.access_count,
+            sd.project_id, sd.project_name,
             COALESCE(cc.cnt, 0) AS chunk_count,
             COALESCE(od.cnt, 0) AS out_cnt,
             COALESCE(idg.cnt, 0) AS in_cnt,
-            COALESCE((SELECT content FROM chunks c WHERE c.document_id = d.id ORDER BY c.order_index ASC LIMIT 1), '') AS first_chunk
-         FROM documents d
-         JOIN projects p ON p.id = d.project_id
-         LEFT JOIN chunk_cnt cc ON cc.doc_id = d.id
-         LEFT JOIN out_deg od ON od.doc_id = d.id
-         LEFT JOIN in_deg idg ON idg.doc_id = d.id
-         WHERE d.deleted_at IS NULL AND {scope_sql} {filter_clause}
-         ORDER BY (COALESCE(od.cnt, 0) + COALESCE(idg.cnt, 0)) DESC, d.q_value DESC, d.updated_at DESC
+            COALESCE((SELECT content FROM chunks c WHERE c.document_id = sd.id ORDER BY c.order_index ASC LIMIT 1), '') AS first_chunk
+         FROM scoped_docs sd
+         LEFT JOIN chunk_cnt cc ON cc.doc_id = sd.id
+         LEFT JOIN out_deg od ON od.doc_id = sd.id
+         LEFT JOIN in_deg idg ON idg.doc_id = sd.id
+         ORDER BY (COALESCE(od.cnt, 0) + COALESCE(idg.cnt, 0)) DESC, sd.q_value DESC, sd.updated_at DESC
          LIMIT ?"
     );
 
