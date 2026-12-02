@@ -106,6 +106,12 @@ fn prepare_wsl_check() -> Result<(), String> {
 }
 
 fn main() {
+    // Isolate Rocket ADE into its own `herdr-core` session by default so it never
+    // touches an already-installed upstream Herdr app's terminals or spaces.
+    if std::env::var_os("HC_SESSION").filter(|v| !v.is_empty()).is_none() {
+        // Safe: called at the very start of main() before any threads are spawned.
+        unsafe { std::env::set_var("HC_SESSION", "rocket"); }
+    }
     let args: Vec<String> = std::env::args().collect();
     #[cfg(target_os = "macos")]
     macos_check::startup(&args);
@@ -164,11 +170,8 @@ fn main() {
         )
         .init();
 
-    update::leave_install_folder();
-    if update::apply_on_startup() {
-        return;
-    }
-
+    // Upstream `releases.herdr.dev` auto-updater is intentionally disabled in the
+    // Rocket ADE fork so stock Herdr releases never overwrite this binary.
     telemetry::clock();
     // A first start sizes the app to the screen and the system's text size.
     let fresh = !settings::path().exists();
@@ -193,10 +196,7 @@ fn main() {
     };
     #[cfg(target_os = "macos")]
     core_bin::install_cli_link();
-    if let Ok(core) = &core {
-        update::after_update(core.clone());
-    }
-    update::start();
+    // Upstream auto-updater disabled in Rocket ADE fork.
     telemetry::start(settings::telemetry_setting(&person));
     bench::start();
     if let Err(e) = mods::write_workspace() {
@@ -279,7 +279,7 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
                 // macOS: always see-through, so a layout can draw its own title bar
                 // live; the app drags the window (window/titlebar.rs).
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Herdr".into()),
+                    title: Some("Rocket ADE".into()),
                     // Windows: hidden for good (it can't change live); the app draws it.
                     appears_transparent: cfg!(any(target_os = "macos", windows)),
                     traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.0), px(7.0))),
@@ -289,8 +289,8 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
                 // system's off on the first render, while KWin maps the window, shrinks
                 // it to 20x20; turning it on later (a "system" layout) is fine.
                 window_decorations: Some(WindowDecorations::Client),
-                // Herdr Dev and other side-by-side builds get their own dock icon.
-                app_id: Some(std::env::var("HERDR_APP_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "herdr-app".into())),
+                // Distinct app_id so Rocket ADE never groups with stock Herdr on the taskbar.
+                app_id: Some(std::env::var("HERDR_APP_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "rocket-ade".into())),
                 ..Default::default()
             };
             cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, requests, window, cx)))

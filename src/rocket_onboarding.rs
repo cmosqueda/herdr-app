@@ -50,7 +50,7 @@ pub fn open(core: Arc<Core>, requests: async_channel::Receiver<Request>, cx: &mu
             title: Some("Rocket ADE — Setup".into()),
             ..Default::default()
         }),
-        app_id: Some("herdr-app".into()),
+        app_id: Some("rocket-ade".into()),
         ..Default::default()
     };
     let icon = Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec()));
